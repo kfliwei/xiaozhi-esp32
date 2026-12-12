@@ -6,9 +6,13 @@
 
 #include <cJSON.h>
 #include <esp_log.h>
+#include <esp_random.h>
+#include <esp_timer.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +25,8 @@ constexpr size_t kMaxResponseBytes = 48 * 1024;
 struct ApiResponse {
     cJSON* json = nullptr;
     std::string error;
+    std::string detail;
+    int status = 0;
 };
 
 void DeleteJson(cJSON* json) {
@@ -52,6 +58,15 @@ void AddNumber(cJSON* object, const char* key, double value) {
     cJSON_AddNumberToObject(object, key, value);
 }
 
+void AddOptionalNumber(cJSON* object, const char* key, cJSON* source, const char* source_key) {
+    cJSON* value = cJSON_GetObjectItemCaseSensitive(source, source_key);
+    if (cJSON_IsNumber(value)) {
+        AddNumber(object, key, value->valuedouble);
+    } else {
+        cJSON_AddNullToObject(object, key);
+    }
+}
+
 cJSON* ErrorResult(const std::string& message) {
     cJSON* result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "ok", false);
@@ -76,54 +91,82 @@ std::string UrlEncode(const std::string& value) {
     return encoded;
 }
 
-ApiResponse GetJson(const std::string& path) {
+ApiResponse RequestJson(const std::string& method, const std::string& path,
+                        const std::string& request_body = "", int timeout_ms = 3500) {
     std::string base_url = HONGPEI_BASE_URL;
     while (!base_url.empty() && base_url.back() == '/') {
         base_url.pop_back();
     }
 
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
-    http->SetTimeout(4000);
+    http->SetTimeout(timeout_ms);
     const std::string url = base_url + path;
-    ESP_LOGI(TAG, "GET %s", path.c_str());
+    ESP_LOGI(TAG, "%s %s", method.c_str(), path.c_str());
+    if (!request_body.empty()) {
+        http->SetHeader("Content-Type", "application/json");
+        http->SetContent(std::string(request_body));
+    }
 
-    if (!http->Open("GET", url)) {
+    if (!http->Open(method, url)) {
         ESP_LOGW(TAG, "Connection failed: %s, error=0x%x", path.c_str(), http->GetLastError());
-        return {nullptr, "无法连接兔宝厨房服务，请确认树莓派已开机且与小智在同一网络。"};
+        return {nullptr, "无法连接兔宝厨房服务，请确认树莓派已开机且与小智在同一网络。", "", 0};
     }
 
     const int status = http->GetStatusCode();
-    if (status != 200) {
-        ESP_LOGW(TAG, "HTTP %d for %s", status, path.c_str());
-        http->Close();
-        if (status == 404) {
-            return {nullptr, "没有找到对应的兔宝菜谱或资源。"};
-        }
-        return {nullptr, "兔宝厨房服务暂时不可用（HTTP " + std::to_string(status) + "）。"};
-    }
-
     const size_t body_length = http->GetBodyLength();
     if (body_length != 0 && body_length != static_cast<size_t>(-1) &&
         body_length > kMaxResponseBytes) {
         http->Close();
         ESP_LOGW(TAG, "Response too large: %u bytes", static_cast<unsigned>(body_length));
-        return {nullptr, "兔宝返回的菜谱数据过大，已停止读取。"};
+        return {nullptr, "兔宝返回的数据过大，已停止读取。", "", status};
     }
 
     std::string body = http->ReadAll();
     http->Close();
     if (body.size() > kMaxResponseBytes) {
         ESP_LOGW(TAG, "Response exceeded limit: %u bytes", static_cast<unsigned>(body.size()));
-        return {nullptr, "兔宝返回的菜谱数据过大，已停止读取。"};
+        return {nullptr, "兔宝返回的数据过大，已停止读取。", "", status};
     }
 
-    cJSON* json = cJSON_ParseWithLength(body.c_str(), body.size());
-    if (json == nullptr) {
-        ESP_LOGW(TAG, "Invalid JSON for %s, body=%u bytes", path.c_str(),
-                 static_cast<unsigned>(body.size()));
-        return {nullptr, "兔宝返回的数据无法解析。"};
+    cJSON* json = nullptr;
+    if (!body.empty()) {
+        json = cJSON_ParseWithLength(body.c_str(), body.size());
+        if (json == nullptr) {
+            ESP_LOGW(TAG, "Invalid JSON for %s, body=%u bytes", path.c_str(),
+                     static_cast<unsigned>(body.size()));
+            if (status >= 200 && status < 300) {
+                return {nullptr, "兔宝返回的数据无法解析。", "", status};
+            }
+        }
     }
-    return {json, ""};
+
+    if (status < 200 || status >= 300) {
+        std::string detail = GetString(json, "detail");
+        DeleteJson(json);
+        if (detail.empty()) {
+            if (status == 404) {
+                detail = "没有找到对应的兔宝菜谱、制作或设备。";
+            } else if (status == 409) {
+                detail = "当前状态不能执行这个操作。";
+            } else {
+                detail = "兔宝厨房服务暂时不可用（HTTP " + std::to_string(status) + "）。";
+            }
+        }
+        ESP_LOGW(TAG, "HTTP %d for %s: %s", status, path.c_str(), detail.c_str());
+        return {nullptr, detail, detail, status};
+    }
+    if (json == nullptr) {
+        return {nullptr, "兔宝没有返回有效数据。", "", status};
+    }
+    return {json, "", "", status};
+}
+
+ApiResponse GetJson(const std::string& path) {
+    return RequestJson("GET", path);
+}
+
+ApiResponse PostJson(const std::string& path, const std::string& body, int timeout_ms = 10000) {
+    return RequestJson("POST", path, body, timeout_ms);
 }
 
 void AddIngredients(cJSON* step, cJSON* output) {
@@ -257,8 +300,7 @@ bool MatchesSpokenQuery(cJSON* recipe, const std::string& raw_query,
     return IsUsefulMatchTerm(category) && ContainsText(raw_query, category);
 }
 
-cJSON* SearchRecipes(const PropertyList& properties) {
-    const std::string raw_query = properties["query"].value<std::string>();
+cJSON* SearchRecipes(const std::string& raw_query) {
     if (raw_query.size() > 192) {
         return ErrorResult("搜索内容过长，请只说菜名、食材或关键词。");
     }
@@ -332,8 +374,10 @@ cJSON* SearchRecipes(const PropertyList& properties) {
     return result;
 }
 
-cJSON* GetRecipe(const PropertyList& properties) {
-    const int recipe_id = properties["recipe_id"].value<int>();
+cJSON* GetRecipe(int recipe_id) {
+    if (recipe_id <= 0) {
+        return ErrorResult("请先提供来自搜索结果的真实recipe_id。");
+    }
     ApiResponse response = GetJson("/api/recipes/" + std::to_string(recipe_id));
     if (!response.error.empty()) {
         return ErrorResult(response.error);
@@ -368,13 +412,14 @@ cJSON* GetRecipe(const PropertyList& properties) {
         cJSON_AddItemToArray(steps, step);
     }
     AddNumber(result, "step_count", total);
-    AddString(result, "usage", "这是菜谱总览。逐步口头指导时应调用 get_recipe_step，每次只讲解一步，不要一次念完全部步骤。");
+    AddString(result, "usage", "逐步指导用recipe_step，每次只讲一步。");
     return result;
 }
 
-cJSON* GetRecipeStep(const PropertyList& properties) {
-    const int recipe_id = properties["recipe_id"].value<int>();
-    const int step_number = properties["step_number"].value<int>();
+cJSON* GetRecipeStep(int recipe_id, int step_number) {
+    if (recipe_id <= 0 || step_number <= 0) {
+        return ErrorResult("请提供真实recipe_id和从1开始的step_number。");
+    }
     ApiResponse response = GetJson("/api/recipes/" + std::to_string(recipe_id));
     if (!response.error.empty()) {
         return ErrorResult(response.error);
@@ -418,41 +463,434 @@ cJSON* GetRecipeStep(const PropertyList& properties) {
     return result;
 }
 
+void AddRunIngredients(cJSON* step, cJSON* output) {
+    cJSON* ingredients = cJSON_GetObjectItemCaseSensitive(step, "ingredients");
+    cJSON* array = cJSON_AddArrayToObject(output, "ingredients");
+    if (!cJSON_IsArray(ingredients)) {
+        return;
+    }
+    const int count = std::min(cJSON_GetArraySize(ingredients), 20);
+    for (int i = 0; i < count; ++i) {
+        cJSON* source = cJSON_GetArrayItem(ingredients, i);
+        cJSON* item = cJSON_CreateObject();
+        AddNumber(item, "id", GetNumber(source, "id"));
+        AddString(item, "name", GetString(source, "name"));
+        AddNumber(item, "target_grams", GetNumber(source, "target_grams"));
+        AddNumber(item, "tolerance_grams", GetNumber(source, "tolerance_grams"));
+        AddOptionalNumber(item, "actual_grams", source, "actual_grams");
+        AddString(item, "status", GetString(source, "status"));
+        AddString(item, "verdict", GetString(source, "verdict"));
+        cJSON_AddItemToArray(array, item);
+    }
+}
+
+void AddStepSummary(cJSON* step, cJSON* output) {
+    if (!cJSON_IsObject(step)) {
+        return;
+    }
+    AddNumber(output, "step_id", GetNumber(step, "id"));
+    AddNumber(output, "step_number", GetNumber(step, "sort") + 1);
+    AddString(output, "name", GetString(step, "name"));
+    AddString(output, "kind", GetString(step, "kind"));
+    AddString(output, "status", GetString(step, "status"));
+    AddString(output, "instruction", GetString(step, "voice_text"));
+    AddNumber(output, "duration_seconds", GetNumber(step, "duration_seconds"));
+    AddNumber(output, "remaining_seconds", GetNumber(step, "remaining_seconds"));
+    cJSON_AddBoolToObject(output, "paused", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(step, "paused")));
+    AddRunIngredients(step, output);
+}
+
+void AddRunState(cJSON* state, cJSON* result) {
+    cJSON* run = cJSON_GetObjectItemCaseSensitive(state, "run");
+    if (!cJSON_IsObject(run)) {
+        return;
+    }
+    AddNumber(result, "run_id", GetNumber(run, "id"));
+    AddNumber(result, "recipe_id", GetNumber(run, "recipe_id"));
+    AddString(result, "recipe_name", GetString(run, "recipe_name"));
+    AddString(result, "run_status", GetString(run, "status"));
+    AddNumber(result, "scale_device_id", GetNumber(run, "device_id"));
+    cJSON_AddBoolToObject(result, "scale_online", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(run, "device_online")));
+
+    cJSON* current = cJSON_GetObjectItemCaseSensitive(state, "current_step");
+    if (cJSON_IsObject(current)) {
+        cJSON* step = cJSON_AddObjectToObject(result, "current_step");
+        AddStepSummary(current, step);
+    }
+
+    cJSON* alarms = cJSON_GetObjectItemCaseSensitive(state, "alarms");
+    cJSON* alarm_array = cJSON_AddArrayToObject(result, "alarms");
+    if (cJSON_IsArray(alarms)) {
+        const int count = std::min(cJSON_GetArraySize(alarms), 5);
+        for (int i = 0; i < count; ++i) {
+            cJSON* source = cJSON_GetArrayItem(alarms, i);
+            cJSON* alarm = cJSON_CreateObject();
+            AddNumber(alarm, "id", GetNumber(source, "id"));
+            AddString(alarm, "kind", GetString(source, "kind"));
+            AddString(alarm, "message", GetString(source, "message"));
+            cJSON_AddItemToArray(alarm_array, alarm);
+        }
+    }
+    AddString(result, "usage", "remaining_seconds为剩余秒数；ingredients中done才是已确认；有alarms优先提醒。");
+}
+
+cJSON* RunStateResult(const std::string& action, cJSON* state) {
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    AddString(result, "action", action);
+    AddRunState(state, result);
+    return result;
+}
+
+bool LoadRun(int requested_run_id, JsonPtr& state, std::string& error) {
+    int run_id = requested_run_id;
+    if (run_id == 0) {
+        ApiResponse list_response = GetJson("/api/runs?status=running&limit=2");
+        if (!list_response.error.empty()) {
+            error = list_response.error;
+            return false;
+        }
+        JsonPtr list(list_response.json, DeleteJson);
+        if (!cJSON_IsArray(list.get())) {
+            error = "兔宝返回的进行中制作列表格式不正确。";
+            return false;
+        }
+        const int count = cJSON_GetArraySize(list.get());
+        if (count == 0) {
+            error = "现在没有正在进行的制作。可以先搜索菜谱，用户明确开始后再调用start_run。";
+            return false;
+        }
+        if (count > 1) {
+            std::string ids;
+            for (int i = 0; i < count; ++i) {
+                if (!ids.empty()) {
+                    ids += "、";
+                }
+                ids += std::to_string(static_cast<int>(GetNumber(cJSON_GetArrayItem(list.get(), i), "id")));
+            }
+            error = "有多个正在进行的制作（ID：" + ids + "），请在run_id中明确指定要操作哪一个。";
+            return false;
+        }
+        run_id = static_cast<int>(GetNumber(cJSON_GetArrayItem(list.get(), 0), "id"));
+    }
+
+    ApiResponse run_response = GetJson("/api/runs/" + std::to_string(run_id));
+    if (!run_response.error.empty()) {
+        error = run_response.error;
+        return false;
+    }
+    if (!cJSON_IsObject(run_response.json)) {
+        DeleteJson(run_response.json);
+        error = "兔宝返回的制作状态格式不正确。";
+        return false;
+    }
+    state.reset(run_response.json);
+    return true;
+}
+
+cJSON* GetScaleStatus() {
+    ApiResponse response = GetJson("/api/device/" + std::to_string(HONGPEI_SCALE_DEVICE_ID) + "/state");
+    if (!response.error.empty()) {
+        return ErrorResult(response.error);
+    }
+    JsonPtr state(response.json, DeleteJson);
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    AddNumber(result, "scale_device_id", GetNumber(state.get(), "device_id"));
+    AddString(result, "scale_name", GetString(state.get(), "name"));
+    const bool online = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state.get(), "online"));
+    cJSON_AddBoolToObject(result, "online", online);
+
+    const double now = GetNumber(state.get(), "server_now");
+    const double sample_at = GetNumber(state.get(), "last_sample_at");
+    const double seen_at = GetNumber(state.get(), "last_seen_at");
+    const double sample_age = sample_at > 0 ? std::max(0.0, now - sample_at) : -1;
+    const double seen_age = seen_at > 0 ? std::max(0.0, now - seen_at) : -1;
+    cJSON_AddBoolToObject(result, "weight_fresh",
+        online && sample_age >= 0 && sample_age <= 5);
+    if (online) {
+        AddNumber(result, "weight_grams", GetNumber(state.get(), "last_grams"));
+    }
+    if (sample_age >= 0) {
+        AddNumber(result, "weight_age_seconds", sample_age);
+    }
+    if (seen_age >= 0) {
+        AddNumber(result, "last_seen_age_seconds", seen_age);
+    }
+
+    cJSON* session = cJSON_GetObjectItemCaseSensitive(state.get(), "session");
+    if (cJSON_IsObject(session)) {
+        cJSON* item = cJSON_AddObjectToObject(result, "active_weigh_session");
+        AddNumber(item, "session_id", GetNumber(session, "id"));
+        AddString(item, "kind", GetString(session, "kind"));
+        AddNumber(item, "run_id", GetNumber(session, "run_id"));
+        AddNumber(item, "target_grams", GetNumber(session, "target_grams"));
+        AddNumber(item, "tolerance_grams", GetNumber(session, "tolerance_grams"));
+        AddString(item, "status", GetString(session, "status"));
+        AddOptionalNumber(item, "reached_grams", session, "reached_grams");
+        AddOptionalNumber(item, "final_grams", session, "final_grams");
+        AddNumber(item, "within_count", GetNumber(session, "within_count"));
+    }
+
+    if (!online) {
+        AddString(result, "warning", "秤离线，不能报告当前重量或承诺命令已送达。");
+    } else if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "weight_fresh"))) {
+        AddString(result, "warning", "重量数据超过5秒未更新。");
+    }
+    return result;
+}
+
+cJSON* KitchenCommand(const std::string& action, int recipe_id, int run_id) {
+    if (action == "start_run") {
+        if (recipe_id <= 0) {
+            return ErrorResult("开始制作必须提供来自搜索结果的真实recipe_id。");
+        }
+        ApiResponse active_response = GetJson("/api/runs?status=running&limit=2");
+        if (!active_response.error.empty()) {
+            return ErrorResult(active_response.error);
+        }
+        JsonPtr active_list(active_response.json, DeleteJson);
+        if (cJSON_GetArraySize(active_list.get()) > 0) {
+            return ErrorResult("已经有进行中的制作，不能重复开始。先查询当前步骤；如需放弃原制作，请在兔宝网页明确操作。");
+        }
+        const std::string body = "{\"recipe_id\":" + std::to_string(recipe_id) +
+            ",\"device_id\":" + std::to_string(HONGPEI_SCALE_DEVICE_ID) +
+            ",\"mode\":\"guide\"}";
+        ApiResponse response = PostJson("/api/runs", body);
+        if (!response.error.empty()) {
+            return ErrorResult(response.error);
+        }
+        JsonPtr state(response.json, DeleteJson);
+        return RunStateResult(action, state.get());
+    }
+
+    if (action == "tare") {
+        ApiResponse response = PostJson(
+            "/api/devices/" + std::to_string(HONGPEI_SCALE_DEVICE_ID) + "/tare", "{}", 8000);
+        if (!response.error.empty()) {
+            return ErrorResult(response.error);
+        }
+        JsonPtr result_json(response.json, DeleteJson);
+        cJSON* result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        AddString(result, "action", action);
+        AddString(result, "status", "queued");
+        AddString(result, "message", "归零命令已进入兔宝队列，不代表秤已经完成归零。稍后读取实时重量确认。");
+        return result;
+    }
+
+    if (action != "current_step" && action != "next_step" &&
+        action != "timer_status" && action != "pause_timer" && action != "resume_timer") {
+        return ErrorResult("不支持的厨房动作：" + action +
+            "。可用：start_run、current_step、next_step、timer_status、pause_timer、resume_timer、tare。");
+    }
+
+    std::string error;
+    JsonPtr state(nullptr, DeleteJson);
+    if (!LoadRun(run_id, state, error)) {
+        return ErrorResult(error);
+    }
+    cJSON* current = cJSON_GetObjectItemCaseSensitive(state.get(), "current_step");
+    if (!cJSON_IsObject(current)) {
+        cJSON* result = ErrorResult("当前没有进行中的步骤；请查看run_status，制作可能已经结束。");
+        AddRunState(state.get(), result);
+        return result;
+    }
+    const int step_id = static_cast<int>(GetNumber(current, "id"));
+    const std::string kind = GetString(current, "kind");
+
+    if (action == "timer_status" || action == "pause_timer" || action == "resume_timer") {
+        if (kind != "timer") {
+            return ErrorResult("当前步骤不是计时器，不能查询或暂停菜谱计时。");
+        }
+        if (action == "pause_timer" && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(current, "paused"))) {
+            return ErrorResult("这个计时器已经暂停，不要重复暂停。");
+        }
+        if (action == "resume_timer" && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(current, "paused"))) {
+            return ErrorResult("这个计时器正在运行，不需要继续。");
+        }
+    }
+
+    if (action == "next_step") {
+        if (kind == "weigh") {
+            return ErrorResult("这是称重步骤，必须由兔宝和厨房秤完成当前原料确认，不能用语音“下一步”跳过。");
+        }
+        if (kind == "timer") {
+            return ErrorResult("计时步骤不能用“下一步”跳过。计时结束后兔宝会自动推进；也可以在网页上明确选择跳过。");
+        }
+        ApiResponse response = PostJson(
+            "/api/runs/" + std::to_string(static_cast<int>(GetNumber(cJSON_GetObjectItemCaseSensitive(state.get(), "run"), "id"))) +
+            "/steps/" + std::to_string(step_id) + "/complete", "{}");
+        if (!response.error.empty()) {
+            return ErrorResult(response.error);
+        }
+        JsonPtr new_state(response.json, DeleteJson);
+        return RunStateResult(action, new_state.get());
+    }
+
+    if (action == "pause_timer" || action == "resume_timer") {
+        const int active_run_id = static_cast<int>(GetNumber(cJSON_GetObjectItemCaseSensitive(state.get(), "run"), "id"));
+        const std::string path = "/api/runs/" + std::to_string(active_run_id) + "/steps/" +
+            std::to_string(step_id) + (action == "pause_timer" ? "/pause" : "/resume");
+        ApiResponse response = PostJson(path, "{}");
+        if (!response.error.empty()) {
+            return ErrorResult(response.error);
+        }
+        JsonPtr new_state(response.json, DeleteJson);
+        return RunStateResult(action, new_state.get());
+    }
+
+    cJSON* result = RunStateResult(action, state.get());
+    if (action == "timer_status") {
+        AddNumber(result, "remaining_seconds", GetNumber(current, "remaining_seconds"));
+        cJSON_AddBoolToObject(result, "paused", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(current, "paused")));
+    }
+    return result;
+}
+
+cJSON* StartQuickWeigh(int target, int tolerance) {
+    if (target <= 0 || target > 100000 || tolerance < 0 || tolerance > 1000) {
+        return ErrorResult("目标克数或允许误差超出范围。");
+    }
+
+    ApiResponse scale_response = GetJson(
+        "/api/device/" + std::to_string(HONGPEI_SCALE_DEVICE_ID) + "/state");
+    if (!scale_response.error.empty()) {
+        return ErrorResult(scale_response.error);
+    }
+    JsonPtr scale(scale_response.json, DeleteJson);
+    if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(scale.get(), "online"))) {
+        return ErrorResult("厨房秤当前离线，无法开始目标称重。请先接通秤并确认在线。");
+    }
+
+    char request_id[48];
+    std::snprintf(request_id, sizeof(request_id), "xz-%llx-%08lx",
+                  static_cast<unsigned long long>(esp_timer_get_time()),
+                  static_cast<unsigned long>(esp_random()));
+    char body[256];
+    std::snprintf(body, sizeof(body),
+                  "{\"device_id\":%d,\"kind\":\"quick\",\"target_grams\":%d,"
+                  "\"tolerance_grams\":%d,\"confirm_mode\":\"manual\",\"client_request_id\":\"%s\"}",
+                  HONGPEI_SCALE_DEVICE_ID, target, tolerance, request_id);
+
+    ApiResponse response = PostJson("/api/weigh/sessions", body);
+    if (!response.error.empty()) {
+        return ErrorResult(response.error);
+    }
+    JsonPtr root(response.json, DeleteJson);
+    cJSON* session = cJSON_GetObjectItemCaseSensitive(root.get(), "session");
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    AddString(result, "action", "start_quick_weigh");
+    if (cJSON_IsObject(session)) {
+        AddNumber(result, "session_id", GetNumber(session, "id"));
+        AddString(result, "status", GetString(session, "status"));
+    }
+    AddNumber(result, "target_grams", target);
+    AddNumber(result, "tolerance_grams", tolerance);
+    AddString(result, "message",
+        "目标称重已创建。请提示用户慢慢添加原料，随后调用get_scale_status读取实时重量；"
+        "达到目标后仍需在厨房秤或兔宝网页确认，不能由语音自动确认。");
+    return result;
+}
+
+cJSON* SetIndependentTimer(const std::string& action, int minutes) {
+    if (action != "start" && action != "hold" && action != "resume" && action != "reset") {
+        return ErrorResult("计时器动作只能是start、hold、resume或reset。");
+    }
+    if (minutes < 1 || minutes > 90) {
+        return ErrorResult("独立计时只支持1到90分钟。");
+    }
+
+    ApiResponse scale_response = GetJson(
+        "/api/device/" + std::to_string(HONGPEI_SCALE_DEVICE_ID) + "/state");
+    if (!scale_response.error.empty()) {
+        return ErrorResult(scale_response.error);
+    }
+    JsonPtr scale(scale_response.json, DeleteJson);
+    if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(scale.get(), "online"))) {
+        return ErrorResult("厨房秤当前离线，独立计时命令尚未送达。");
+    }
+
+    const std::string body = "{\"action\":\"" + action +
+        "\",\"minutes\":" + std::to_string(minutes) + "}";
+    ApiResponse response = PostJson(
+        "/api/devices/" + std::to_string(HONGPEI_SCALE_DEVICE_ID) + "/timer", body);
+    if (!response.error.empty()) {
+        return ErrorResult(response.error);
+    }
+    JsonPtr root(response.json, DeleteJson);
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    AddString(result, "action", action);
+    AddNumber(result, "minutes", minutes);
+    AddString(result, "status", "queued");
+    AddString(result, "message",
+        "独立计时命令已进入队列，等待厨房秤下一次心跳取走。"
+        "兔宝没有回传这个独立计时器的剩余时间，因此不能回答还剩几秒，也不能声称计时已经结束。"
+        "若需要可查询、可暂停并与菜谱步骤同步的倒计时，请使用当前制作中的timer_status/pause_timer/resume_timer。");
+    return result;
+}
+
+cJSON* DispatchKitchen(const PropertyList& properties) {
+    const std::string action = properties["action"].value<std::string>();
+    const std::string query = properties["query"].value<std::string>();
+    const std::string option = properties["option"].value<std::string>();
+    const int recipe_id = properties["recipe_id"].value<int>();
+    const int step_number = properties["step_number"].value<int>();
+    const int run_id = properties["run_id"].value<int>();
+    const int value = properties["value"].value<int>();
+    const int tolerance = properties["tolerance"].value<int>();
+
+    if (action == "search" || action == "search_recipes") {
+        return SearchRecipes(query);
+    }
+    if (action == "recipe" || action == "get_recipe") {
+        return GetRecipe(recipe_id);
+    }
+    if (action == "recipe_step" || action == "get_recipe_step") {
+        return GetRecipeStep(recipe_id, step_number);
+    }
+    if (action == "scale" || action == "get_scale_status") {
+        return GetScaleStatus();
+    }
+    if (action == "weigh" || action == "start_quick_weigh") {
+        return StartQuickWeigh(value, tolerance);
+    }
+    if (action == "independent_timer") {
+        return SetIndependentTimer(option, value);
+    }
+    if (action == "start_run" || action == "current_step" || action == "next_step" ||
+        action == "timer_status" || action == "pause_timer" || action == "resume_timer" ||
+        action == "tare") {
+        return KitchenCommand(action, recipe_id, run_id);
+    }
+    return ErrorResult("未知action：" + action +
+        "。可用search、recipe、recipe_step、scale、weigh、start_run、current_step、next_step、"
+        "timer_status、pause_timer、resume_timer、tare、independent_timer。");
+}
+
 }  // namespace
 
 void InitializeHongpeiTools() {
     auto& mcp = McpServer::GetInstance();
 
     mcp.AddTool(
-        "self.hongpei.search_recipes",
-        "搜索兔宝家庭美食中已收录的菜谱。用户说出菜名、食材或关键词时，提取核心搜索词填入query，不要把“帮我查一下”“用兔宝厨房”等指令原文填入。用户询问全部菜谱、有什么菜时，query留空或省略。普通美食闲聊不要强行调用。返回最多5个候选及其真实recipe_id。用户未明确选择哪一道菜时，先播报候选并询问，不要猜测ID。",
+        "self.hongpei.kitchen",
+        "兔宝厨房。仅在用户明确提到兔宝、菜谱、称重或厨房计时时调用，普通闲聊不要调用。action：search（按query搜菜名/食材，空query列全部）、recipe（recipe_id看总览）、recipe_step（recipe_id和step_number看一步）、scale（实时重量和秤状态）、weigh（value为目标克数，开始目标称重）、start_run（recipe_id开始制作）、current_step、next_step、timer_status、pause_timer、resume_timer、tare、independent_timer（option为start/hold/resume/reset，value为1到90分钟）。run_id仅在多个制作时指定。实时数据必须以返回为准；称重和计时不能跳过，命令queued仅表示已入队，独立计时不回传剩余时间。",
         PropertyList({
+            Property("action", kPropertyTypeString),
             Property("query", kPropertyTypeString, std::string("")),
+            Property("option", kPropertyTypeString, std::string("")),
+            Property("recipe_id", kPropertyTypeInteger, 0, 0, 100000),
+            Property("step_number", kPropertyTypeInteger, 0, 0, 100),
+            Property("run_id", kPropertyTypeInteger, 0, 0, 100000),
+            Property("value", kPropertyTypeInteger, 0, 0, 100000),
+            Property("tolerance", kPropertyTypeInteger, 2, 0, 1000),
         }),
         [](const PropertyList& properties) -> ReturnValue {
-            return SearchRecipes(properties);
+            return DispatchKitchen(properties);
         });
 
-    mcp.AddTool(
-        "self.hongpei.get_recipe",
-        "根据recipe_id获取兔宝菜谱总览，包括步骤名称、类型、预计时间和称重原料。recipe_id必须来自search_recipes结果或用户明确指定，不能编造。需要逐步指导时，随后调用get_recipe_step，每次只向用户讲解当前一步，不要一次念完整个菜谱。",
-        PropertyList({
-            Property("recipe_id", kPropertyTypeInteger, 1, 100000),
-        }),
-        [](const PropertyList& properties) -> ReturnValue {
-            return GetRecipe(properties);
-        });
-
-    mcp.AddTool(
-        "self.hongpei.get_recipe_step",
-        "获取兔宝菜谱的指定一步及该步原料克数，step_number从1开始。用于用户询问第一步、下一步、当前怎么做、这一步放多少克原料。若不知道步骤编号，先调用get_recipe查看总览。只讲解返回的这一步，不自行修改配方或省略称重、计时要求；这是只读查询，不代表步骤已经开始或完成。",
-        PropertyList({
-            Property("recipe_id", kPropertyTypeInteger, 1, 100000),
-            Property("step_number", kPropertyTypeInteger, 1, 100),
-        }),
-        [](const PropertyList& properties) -> ReturnValue {
-            return GetRecipeStep(properties);
-        });
-
-    ESP_LOGI(TAG, "Read-only Hongpei recipe tools registered");
+    ESP_LOGI(TAG, "Hongpei kitchen tool registered");
 }

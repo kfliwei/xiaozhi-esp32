@@ -40,6 +40,11 @@
 #define HONGPEI_BASE_URL "http://192.168.2.123"
 #endif
 
+// 兔宝中的“厨房秤”设备 ID；不是小智自身的设备 ID。
+#ifndef HONGPEI_SCALE_DEVICE_ID
+#define HONGPEI_SCALE_DEVICE_ID 1
+#endif
+
 #define BUILTIN_LED_GPIO        GPIO_NUM_48
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
 #define TOUCH_BUTTON_GPIO       GPIO_NUM_NC
