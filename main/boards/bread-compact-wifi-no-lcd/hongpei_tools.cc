@@ -92,8 +92,11 @@ std::string UrlEncode(const std::string& value) {
 }
 
 ApiResponse RequestJson(const std::string& method, const std::string& path,
-                        const std::string& request_body = "", int timeout_ms = 3500) {
-    std::string base_url = HONGPEI_BASE_URL;
+                        const std::string& request_body = "", int timeout_ms = 3500,
+                        const char* base = HONGPEI_BASE_URL,
+                        const char* service_name = "兔宝厨房") {
+    std::string base_url = base;
+    const std::string service = service_name;
     while (!base_url.empty() && base_url.back() == '/') {
         base_url.pop_back();
     }
@@ -109,7 +112,7 @@ ApiResponse RequestJson(const std::string& method, const std::string& path,
 
     if (!http->Open(method, url)) {
         ESP_LOGW(TAG, "Connection failed: %s, error=0x%x", path.c_str(), http->GetLastError());
-        return {nullptr, "无法连接兔宝厨房服务，请确认树莓派已开机且与小智在同一网络。", "", 0};
+        return {nullptr, "无法连接" + service + "，请确认设备已开机且与小智在同一网络。", "", 0};
     }
 
     const int status = http->GetStatusCode();
@@ -118,14 +121,14 @@ ApiResponse RequestJson(const std::string& method, const std::string& path,
         body_length > kMaxResponseBytes) {
         http->Close();
         ESP_LOGW(TAG, "Response too large: %u bytes", static_cast<unsigned>(body_length));
-        return {nullptr, "兔宝返回的数据过大，已停止读取。", "", status};
+        return {nullptr, service + "返回的数据过大，已停止读取。", "", status};
     }
 
     std::string body = http->ReadAll();
     http->Close();
     if (body.size() > kMaxResponseBytes) {
         ESP_LOGW(TAG, "Response exceeded limit: %u bytes", static_cast<unsigned>(body.size()));
-        return {nullptr, "兔宝返回的数据过大，已停止读取。", "", status};
+        return {nullptr, service + "返回的数据过大，已停止读取。", "", status};
     }
 
     cJSON* json = nullptr;
@@ -135,7 +138,7 @@ ApiResponse RequestJson(const std::string& method, const std::string& path,
             ESP_LOGW(TAG, "Invalid JSON for %s, body=%u bytes", path.c_str(),
                      static_cast<unsigned>(body.size()));
             if (status >= 200 && status < 300) {
-                return {nullptr, "兔宝返回的数据无法解析。", "", status};
+                return {nullptr, service + "返回的数据无法解析。", "", status};
             }
         }
     }
@@ -145,18 +148,18 @@ ApiResponse RequestJson(const std::string& method, const std::string& path,
         DeleteJson(json);
         if (detail.empty()) {
             if (status == 404) {
-                detail = "没有找到对应的兔宝菜谱、制作或设备。";
+                detail = "没有找到对应的" + service + "数据或接口。";
             } else if (status == 409) {
                 detail = "当前状态不能执行这个操作。";
             } else {
-                detail = "兔宝厨房服务暂时不可用（HTTP " + std::to_string(status) + "）。";
+                detail = service + "暂时不可用（HTTP " + std::to_string(status) + "）。";
             }
         }
         ESP_LOGW(TAG, "HTTP %d for %s: %s", status, path.c_str(), detail.c_str());
         return {nullptr, detail, detail, status};
     }
     if (json == nullptr) {
-        return {nullptr, "兔宝没有返回有效数据。", "", status};
+        return {nullptr, service + "没有返回有效数据。", "", status};
     }
     return {json, "", "", status};
 }
@@ -832,6 +835,51 @@ cJSON* SetIndependentTimer(const std::string& action, int minutes) {
     return result;
 }
 
+cJSON* GetTemperature() {
+    ApiResponse response = RequestJson("GET", "/api", "", 2500, CEWEN_BASE_URL, "测温网关");
+    if (!response.error.empty()) {
+        return ErrorResult(response.error);
+    }
+    JsonPtr state(response.json, DeleteJson);
+    if (!cJSON_IsObject(state.get())) {
+        return ErrorResult("测温网关返回的数据格式不正确。");
+    }
+
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    AddString(result, "device", "cewen");
+    AddOptionalNumber(result, "outlet_c", state.get(), "temp");
+    AddString(result, "outlet_source", GetString(state.get(), "source"));
+    AddOptionalNumber(result, "outlet_max_c", state.get(), "max");
+    AddOptionalNumber(result, "outlet_min_c", state.get(), "min");
+    AddOptionalNumber(result, "indoor_c", state.get(), "env_t");
+    AddOptionalNumber(result, "indoor_humidity_percent", state.get(), "env_h");
+    AddOptionalNumber(result, "indoor_age_seconds", state.get(), "env_age_s");
+    cJSON_AddBoolToObject(result, "gd32_online", GetNumber(state.get(), "gd") == 1);
+    cJSON_AddBoolToObject(result, "wifi_connected", GetNumber(state.get(), "wifi") == 1);
+    AddOptionalNumber(result, "wifi_rssi_dbm", state.get(), "rssi");
+    AddOptionalNumber(result, "uptime_seconds", state.get(), "uptime_s");
+    AddString(result, "gateway_version", GetString(state.get(), "version"));
+
+    if (!cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(state.get(), "temp"))) {
+        AddString(result, "outlet_warning", "出风口温度暂时无效，应明确说读不到，不要猜测。");
+    }
+    if (!cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(state.get(), "env_t"))) {
+        AddString(result, "indoor_temperature_warning", "还没有读到有效的室内温度，不要猜测。");
+    }
+    if (!cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(state.get(), "env_h"))) {
+        AddString(result, "indoor_humidity_warning", "室内湿度暂无30秒内的有效读数，不要播报旧湿度；这不影响报告最近一次室内温度。");
+    }
+    if (GetNumber(state.get(), "gd") != 1) {
+        AddString(result, "gd32_warning", "GD32中控链路当前离线。");
+    }
+    AddString(result, "usage",
+        "outlet_c是出风口温度；outlet_source=node表示无线节点，max6675表示网关热电偶兜底，none表示无效。"
+        "indoor_c是最近一次有效室内温度，非null时直接按该值回答；超过30秒时可称为最近一次测到的温度，不要声称是刚刚实时测得，用户追问时效时依据indoor_age_seconds说明。"
+        "indoor_humidity_percent只代表30秒内的有效湿度，为null时不要播报旧湿度。按用户问题选择对应数值，不要把出风口温度当成室内温度。");
+    return result;
+}
+
 cJSON* DispatchKitchen(const PropertyList& properties) {
     const std::string action = properties["action"].value<std::string>();
     const std::string query = properties["query"].value<std::string>();
@@ -854,6 +902,9 @@ cJSON* DispatchKitchen(const PropertyList& properties) {
     if (action == "scale" || action == "get_scale_status") {
         return GetScaleStatus();
     }
+    if (action == "temperature" || action == "cewen_status") {
+        return GetTemperature();
+    }
     if (action == "weigh" || action == "start_quick_weigh") {
         return StartQuickWeigh(value, tolerance);
     }
@@ -866,7 +917,7 @@ cJSON* DispatchKitchen(const PropertyList& properties) {
         return KitchenCommand(action, recipe_id, run_id);
     }
     return ErrorResult("未知action：" + action +
-        "。可用search、recipe、recipe_step、scale、weigh、start_run、current_step、next_step、"
+        "。可用search、recipe、recipe_step、scale、temperature、weigh、start_run、current_step、next_step、"
         "timer_status、pause_timer、resume_timer、tare、independent_timer。");
 }
 
@@ -877,7 +928,7 @@ void InitializeHongpeiTools() {
 
     mcp.AddTool(
         "self.hongpei.kitchen",
-        "兔宝厨房。仅在用户明确提到兔宝、菜谱、称重或厨房计时时调用，普通闲聊不要调用。action：search（按query搜菜名/食材，空query列全部）、recipe（recipe_id看总览）、recipe_step（recipe_id和step_number看一步）、scale（实时重量和秤状态）、weigh（value为目标克数，开始目标称重）、start_run（recipe_id开始制作）、current_step、next_step、timer_status、pause_timer、resume_timer、tare、independent_timer（option为start/hold/resume/reset，value为1到90分钟）。run_id仅在多个制作时指定。实时数据必须以返回为准；称重和计时不能跳过，命令queued仅表示已入队，独立计时不回传剩余时间。",
+        "兔宝厨房与cewen测温。仅在用户明确提到兔宝、菜谱、称重、厨房计时、出风口温度、室内温湿度或测温网关/GD32状态时调用，普通闲聊和天气问题不要调用。action：search（query搜菜名/食材，空query列全部）、recipe、recipe_step、scale（重量和秤状态）、temperature（出风口、室内温湿度、网关和GD32状态）、weigh（value目标克数）、start_run、current_step、next_step、timer_status、pause_timer、resume_timer、tare、independent_timer（option为start/hold/resume/reset，value为1到90分钟）。run_id仅在多个制作时指定。实时数据以返回为准；称重和计时不能跳过，queued仅表示已入队，独立计时不回传剩余时间。",
         PropertyList({
             Property("action", kPropertyTypeString),
             Property("query", kPropertyTypeString, std::string("")),

@@ -45,6 +45,11 @@
 #define HONGPEI_SCALE_DEVICE_ID 1
 #endif
 
+// cewen 测温网关（ESP32-S3），提供出风口、室内温湿度和 GD32 状态。
+#ifndef CEWEN_BASE_URL
+#define CEWEN_BASE_URL "http://192.168.2.224"
+#endif
+
 #define BUILTIN_LED_GPIO        GPIO_NUM_48
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
 #define TOUCH_BUTTON_GPIO       GPIO_NUM_NC
